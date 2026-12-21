@@ -37,7 +37,7 @@ HEADERS = {
 # 可选登录态：用户本人 Stream 抓沃尔玛微信小程序得到的令牌
 # （在 Authorization 头与 Cookie 的 ut 中同值，无 X-Token 头），经
 # bin/import_auth.py 导入到 ~/.walmart-cn/auth.json（0600）。
-# 商品侧匿名已通，令牌只用于 auth_status 探活与后续订单查询；
+# 商品侧匿名已通，令牌用于 auth_status 探活与 list_orders 订单查询；
 # 2026-12-21 真实令牌探活已验证通过（客户端以 X-Token 头发送，
 # 服务端接受）；有效期/互踢仍未验证。
 AUTH_PATH = os.environ.get(
@@ -319,7 +319,7 @@ def auth_status(_args: dict) -> dict:
             "token_imported": False,
             "note": (
                 "商品搜索/新品/详情/价格库存均为匿名接口，2026-12-21 实测无需登录、"
-                "无需签名。订单查询未实现：可选登录令牌为微信小程序抓包的 "
+                "无需签名。订单查询（list_orders）需登录令牌：微信小程序抓包的 "
                 "Authorization/Cookie ut（2026-12-21 已验证），用户本人抓包后"
                 "经 bin/import_auth.py 导入。"
             ),
@@ -335,9 +335,109 @@ def auth_status(_args: dict) -> dict:
         "token_imported": True,
         "probe_code": code,
         "note": (
-            "令牌有效（会员接口探活通过）；订单查询尚未实现。"
+            "令牌有效（会员接口探活通过）；可用 list_orders 查订单。"
             if logged_in
             else "令牌已导入但探活未通过（可能已过期或被互踢），需重新抓包导入；"
             "商品侧匿名查询不受影响。"
         ),
+    }
+
+
+# 订单字段白名单：只回订单本身字段，收货地址/手机号/收货人姓名
+# 即使接口返回也过滤掉（个人数据最小化）。
+_ORDER_SCALAR_KEYS = (
+    "orderId", "orderNo", "orderCode", "parentOrderId",
+    "createTime", "orderTime", "submitTime", "payTime",
+    "orderStatus", "status", "statusName", "orderStatusName",
+    "statusDesc", "orderState", "stateName",
+    "totalAmount", "payAmount", "actualAmount", "orderAmount",
+    "totalPrice", "amount", "freight", "discountAmount",
+    "storeId", "storeName", "deliveryType", "orderSource",
+    "productCount", "totalQuantity", "quantity",
+)
+_ORDER_PRODUCT_LIST_KEYS = (
+    "productList", "orderProductList", "productVOList",
+    "items", "orderItems", "goodsList", "orderDetailList",
+)
+_ORDER_PRODUCT_KEYS = (
+    "mpId", "productId", "productName", "mpName", "name", "goodsName",
+    "quantity", "num", "count", "productNum", "buyNum",
+    "price", "salePrice", "unitPrice", "spec", "specification",
+)
+
+
+def _fmt_time(value):
+    if isinstance(value, (int, float)) and value > 10**11:
+        return datetime.fromtimestamp(
+            value / 1000, tz=timezone.utc
+        ).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return value
+
+
+def _simplify_order(order: dict) -> dict:
+    out = {}
+    for key in _ORDER_SCALAR_KEYS:
+        if key in order and isinstance(order[key], (str, int, float, bool)):
+            out[key] = _fmt_time(order[key]) if "Time" in key else order[key]
+    for list_key in _ORDER_PRODUCT_LIST_KEYS:
+        products = order.get(list_key)
+        if isinstance(products, list) and products:
+            out["products"] = [
+                {
+                    k: p[k]
+                    for k in _ORDER_PRODUCT_KEYS
+                    if k in p and isinstance(p[k], (str, int, float, bool))
+                }
+                for p in products
+                if isinstance(p, dict)
+            ]
+            break
+    return out
+
+
+def list_orders(args: dict) -> dict:
+    """只读订单列表（需导入登录令牌）。
+
+    接口 GET /oms-api/frontapi/myorder/query/list，2026-12-21 真实
+    令牌实测 code 0；分页参数 currentPage/itemsPerPage（传 0 时
+    接口校验报错证实）。orderStatus 筛选格式未验证，不暴露。
+    返回字段经白名单过滤，不含收货地址/手机号/收货人姓名。
+    """
+    if not _load_token():
+        return {
+            "logged_in": False,
+            "orders": [],
+            "note": (
+                "订单查询需要登录令牌：本人 Stream 抓沃尔玛微信小程序"
+                "（令牌在 Authorization 头/Cookie ut 中），经 "
+                "bin/import_auth.py 导入 ~/.walmart-cn/auth.json 后再查。"
+                "商品搜索/新品/详情匿名可用，不受影响。"
+            ),
+        }
+    page = max(int(args.get("page") or 1), 1)
+    page_size = min(max(int(args.get("page_size") or 10), 1), 50)
+    data = _get(
+        "/oms-api/frontapi/myorder/query/list",
+        {"currentPage": page, "itemsPerPage": page_size},
+        raise_on_error=False,
+    )
+    code = str(data.get("code"))
+    if code == "770012":
+        raise WalmartError(
+            "登录令牌已失效（770012 没有登录或者登录超时），"
+            "需重新 Stream 抓沃尔玛微信小程序令牌并导入"
+        )
+    if code not in ("0", "200"):
+        raise WalmartError(
+            f"订单接口返回 code={code} message={data.get('message')}"
+        )
+    orders = data.get("data") or []
+    return {
+        "logged_in": True,
+        "page": page,
+        "page_size": page_size,
+        "total_count": data.get("total"),
+        "total_pages": data.get("totalPages"),
+        "orders": [_simplify_order(o) for o in orders if isinstance(o, dict)],
+        "note": "已过滤收货地址/手机号/收货人姓名，仅返回订单本身字段",
     }

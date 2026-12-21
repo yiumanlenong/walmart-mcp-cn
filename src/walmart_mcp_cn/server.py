@@ -29,7 +29,7 @@ STORE_PROPS = {
 TOOLS = [
     {
         "name": "auth_status",
-        "description": "登录状态：本工具匿名只读，无需登录；订单未实现",
+        "description": "登录状态：商品查询匿名只读无需登录；订单查询需导入抓包令牌，导入后探活",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": client.auth_status,
     },
@@ -97,6 +97,18 @@ TOOLS = [
             "required": ["keyword"],
         },
         "handler": client.suggest_keywords,
+    },
+    {
+        "name": "list_orders",
+        "description": "只读订单列表（需导入登录令牌，见 auth_status）；返回订单号/时间/状态/金额/商品摘要，已过滤收货地址/手机号/收货人姓名",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page": {"type": "integer", "default": 1},
+                "page_size": {"type": "integer", "default": 10},
+            },
+        },
+        "handler": client.list_orders,
     },
 ]
 

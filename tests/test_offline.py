@@ -29,10 +29,25 @@ def test_tools_list():
         "new_products",
         "get_product",
         "suggest_keywords",
+        "list_orders",
     ]
+
+
+def test_simplify_order_filters_pii():
+    order = {
+        "orderId": "123", "totalAmount": 9.9, "statusName": "已完成",
+        "receiverName": "张三", "receiverMobile": "13800000000",
+        "receiverAddress": "某地址",
+        "productList": [{"mpName": "牛奶", "quantity": 2, "mobile": "138"}],
+    }
+    out = client._simplify_order(order)
+    assert out["orderId"] == "123" and out["products"][0]["mpName"] == "牛奶"
+    assert "receiverName" not in out and "receiverMobile" not in out
+    assert "receiverAddress" not in out and "mobile" not in out["products"][0]
 
 
 if __name__ == "__main__":
     test_simplify_marks_new()
     test_tools_list()
+    test_simplify_order_filters_pii()
     print("ok")
