@@ -34,15 +34,42 @@ HEADERS = {
     "Referer": "https://h5-happ.walmartmobile.cn/",
 }
 
+# 可选登录态：用户本人 Stream 抓沃尔玛微信小程序得到的令牌
+# （在 Authorization 头与 Cookie 的 ut 中同值，无 X-Token 头），经
+# bin/import_auth.py 导入到 ~/.walmart-cn/auth.json（0600）。
+# 商品侧匿名已通，令牌只用于 auth_status 探活与后续订单查询；
+# 2026-12-21 真实令牌探活已验证通过（客户端以 X-Token 头发送，
+# 服务端接受）；有效期/互踢仍未验证。
+AUTH_PATH = os.environ.get(
+    "WALMART_AUTH_PATH", os.path.expanduser("~/.walmart-cn/auth.json")
+)
+
+
+def _load_token() -> str:
+    try:
+        with open(AUTH_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("x_token") or data.get("ut") or "").strip()
+
+
+def _headers() -> dict:
+    headers = dict(HEADERS)
+    token = _load_token()
+    if token:
+        headers["X-Token"] = token
+    return headers
+
 
 class WalmartError(RuntimeError):
     pass
 
 
-def _get(path: str, params: dict) -> dict:
+def _get(path: str, params: dict, *, raise_on_error: bool = True) -> dict:
     clean = {k: v for k, v in params.items() if v is not None and v != ""}
     url = BASE_URL + path + "?" + urllib.parse.urlencode(clean, doseq=True)
-    req = urllib.request.Request(url, headers=HEADERS, method="GET")
+    req = urllib.request.Request(url, headers=_headers(), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             body = resp.read().decode("utf-8", "ignore")
@@ -55,7 +82,7 @@ def _get(path: str, params: dict) -> dict:
         data = json.loads(body)
     except json.JSONDecodeError as exc:
         raise WalmartError(f"响应不是 JSON {path}: {body[:200]}") from exc
-    if str(data.get("code")) not in ("0", "200"):
+    if raise_on_error and str(data.get("code")) not in ("0", "200"):
         raise WalmartError(
             f"接口返回 code={data.get('code')} message={data.get('message')}"
         )
@@ -279,14 +306,38 @@ def suggest_keywords(args: dict) -> dict:
 
 
 def auth_status(_args: dict) -> dict:
-    return {
-        "logged_in": False,
+    """匿名可用；已导入令牌时探活一次，只报状态不回传会员资料。"""
+    base = {
         "login_required": False,
-        "note": (
-            "商品搜索/新品/详情/价格库存均为匿名接口，2026-12-21 实测无需登录、"
-            "无需签名。订单查询未实现：需要小程序/App 登录令牌（ut），"
-            "本工具不收集、不导入登录态。"
-        ),
         "default_store_id": DEFAULT_STORE_ID,
         "default_area_code": DEFAULT_AREA_CODE,
+    }
+    if not _load_token():
+        return {
+            **base,
+            "logged_in": False,
+            "token_imported": False,
+            "note": (
+                "商品搜索/新品/详情/价格库存均为匿名接口，2026-12-21 实测无需登录、"
+                "无需签名。订单查询未实现：可选登录令牌为微信小程序抓包的 "
+                "Authorization/Cookie ut（2026-12-21 已验证），用户本人抓包后"
+                "经 bin/import_auth.py 导入。"
+            ),
+        }
+    # 会员信息接口匿名返回 770012（没有登录或者登录超时），
+    # 用它探活；响应里的个人资料直接丢弃，不返回、不记录。
+    data = _get("/crm-web/frontapi/member/info/get", {}, raise_on_error=False)
+    code = str(data.get("code"))
+    logged_in = code in ("0", "200")
+    return {
+        **base,
+        "logged_in": logged_in,
+        "token_imported": True,
+        "probe_code": code,
+        "note": (
+            "令牌有效（会员接口探活通过）；订单查询尚未实现。"
+            if logged_in
+            else "令牌已导入但探活未通过（可能已过期或被互踢），需重新抓包导入；"
+            "商品侧匿名查询不受影响。"
+        ),
     }
